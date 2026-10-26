@@ -1,0 +1,6 @@
+[JACC]
+backends = ["amdgpu"]
+default_backend = "amdgpu"
+
+    [JACC.placement]
+    amdgpu = "deps"

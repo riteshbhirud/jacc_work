@@ -1,0 +1,6 @@
+build/
+Manifest.toml
+*.bin
+.DS_Store
+results/raw/
+envs/*-patched/
