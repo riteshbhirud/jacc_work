@@ -5,5 +5,7 @@ using Adapt: Adapt
 
 include("primitives.jl")
 include("bitpacking.jl")
+include("rans.jl")
+include("tans_selfsync.jl")
 
 end
