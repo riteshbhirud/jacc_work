@@ -7,5 +7,6 @@ include("primitives.jl")
 include("bitpacking.jl")
 include("rans.jl")
 include("tans_selfsync.jl")
+include("babelstream.jl")
 
 end
