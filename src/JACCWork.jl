@@ -10,5 +10,6 @@ include("tans_selfsync.jl")
 include("babelstream.jl")
 include("xsbench.jl")
 include("hartreefock.jl")
+include("lulesh.jl")
 
 end

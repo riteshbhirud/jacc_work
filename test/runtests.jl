@@ -5,7 +5,7 @@ using JACCWork, Random, Test
 # no Float64 on Metal
 const HAS_F64 = JACC.default_float() === Float64
 const GROUPS = isempty(ARGS) ?
-               ["primitives", "bitpacking", "entropy", "stream", "xsbench", "hartreefock"] : ARGS
+               ["primitives", "bitpacking", "entropy", "stream", "xsbench", "hartreefock", "lulesh"] : ARGS
 
 @testset "$(nameof(typeof(JACC.default_backend())))" begin
     for g in GROUPS
