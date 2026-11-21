@@ -1,0 +1,390 @@
+diff --git a/ext/AMDGPUExt/experimental/scan.jl b/ext/AMDGPUExt/experimental/scan.jl
+index a12853a..2bf292a 100644
+--- a/ext/AMDGPUExt/experimental/scan.jl
++++ b/ext/AMDGPUExt/experimental/scan.jl
+@@ -28,8 +28,14 @@ function JACC.Experimental.parallel_scan(
+     kernel1(kargs...; groupsize = threads, gridsize = blocks, shmem = shmem_size)
+ 
+     offset_values = AMDGPU.ROCArray{typeof(init)}(undef, blocks)
+-    kargs = _kernel_args(offset_values, red, op, init)
+-    kernel2(kargs...; groupsize = 1, gridsize = 1)
++    if blocks <= JACC.Experimental.SERIAL_SCAN_BLOCKS
++        kargs = _kernel_args(offset_values, red, op, init)
++        kernel2(kargs...; groupsize = 1, gridsize = 1)
++    else
++        JACC.Experimental.parallel_scan(
++            JACC.Experimental._block_offsets_kernel, ROCBackend, blocks,
++            offset_values, red, op; op = op, init = init)
++    end
+ 
+     kargs = _kernel_args(offset_values, ret, N, op, init, f, x...)
+     kernel3(kargs...; groupsize = threads, gridsize = blocks, shmem = 2 * shmem_size)
+diff --git a/ext/CUDAExt/experimental/scan.jl b/ext/CUDAExt/experimental/scan.jl
+index ea5c912..2ab228a 100644
+--- a/ext/CUDAExt/experimental/scan.jl
++++ b/ext/CUDAExt/experimental/scan.jl
+@@ -28,8 +28,14 @@ function JACC.Experimental.parallel_scan(
+     kernel1(kargs...; threads = threads, blocks = blocks, shmem = shmem_size)
+ 
+     offset_values = CUDA.CuArray{typeof(init)}(undef, blocks)
+-    kargs = _kernel_args(offset_values, red, op, init)
+-    kernel2(kargs...; threads = 1, blocks = 1)
++    if blocks <= JACC.Experimental.SERIAL_SCAN_BLOCKS
++        kargs = _kernel_args(offset_values, red, op, init)
++        kernel2(kargs...; threads = 1, blocks = 1)
++    else
++        JACC.Experimental.parallel_scan(
++            JACC.Experimental._block_offsets_kernel, CUDABackend, blocks,
++            offset_values, red, op; op = op, init = init)
++    end
+ 
+     kargs = _kernel_args(offset_values, ret, N, op, init, f, x...)
+     kernel3(kargs...; threads = threads, blocks = blocks, shmem = 2 * shmem_size)
+diff --git a/ext/MetalExt/experimental/scan.jl b/ext/MetalExt/experimental/scan.jl
+index 13d2f89..04c04ba 100644
+--- a/ext/MetalExt/experimental/scan.jl
++++ b/ext/MetalExt/experimental/scan.jl
+@@ -1,77 +1,86 @@
+ using MetalExt: _kernel_maxthreads, _make_kname, MetalTag
+ 
++# consecutive elements per work-item
++const SCAN_RUN = 8
++
+ function JACC.Experimental.parallel_scan(
+         f::F, ::MetalTag, N::Integer, x::Vararg{Any, NV};
+         op::OP, init, name = nothing) where {F, NV, OP}
++    N > 0 || return init
+     red_inst = Metal.MtlArray{typeof(init)}(undef, 0)
+-
+-    kargs1 = (Val(512), N, op, red_inst, init, f, x...)
+-    (kernel1, maxThreads_1) = _kernel_maxthreads(
+-        _scan_reduce, kargs1, _make_kname(name, "scan_reduce"))
+-
+-    off_inst = Metal.MtlArray{typeof(init)}(undef, 0)
+-    kargs2 = (off_inst, red_inst, op, init)
+-    (kernel2, maxThreads_2) = _kernel_maxthreads(_scan_serial_ex, kargs2,
+-        _make_kname(name, "scan_serial_ex"))
+-
+     ret = Metal.MtlArray([init])
+-    kargs3 = (Val(512), off_inst, ret, N, op, init, f, x...)
+-    (kernel3, maxThreads_3) = _kernel_maxthreads(_scan_blocks, kargs3,
+-        _make_kname(name, "scan_blocks"))
+-
+-    threads = min(maxThreads_1, maxThreads_2, maxThreads_3, 512)
+-    blocks = cld(N, threads)
+-    shmem_size = threads * sizeof(init)
++    kernel1, kernel3, threads = _scan_kernels(
++        N, op, red_inst, ret, init, f, x...; name)
++    chunk = threads * SCAN_RUN
++    blocks = cld(N, chunk)
+ 
+     red = Metal.MtlArray{typeof(init)}(undef, blocks)
+-    kargs = (Val(threads), N, op, red, init, f, x...)
+-    kernel1(kargs...; threads = threads, groups = blocks)
+-
+     offset_values = Metal.MtlArray{typeof(init)}(undef, blocks)
+-    kargs = (offset_values, red, op, init)
+-    kernel2(kargs...; threads = 1, groups = 1)
+-
+-    kargs = (Val(512), offset_values, ret, N, op, init, f, x...)
+-    kernel3(kargs...; threads = threads, groups = blocks)
++    kernel1(Val(threads), Val(SCAN_RUN), N, op, red, init, f, x...;
++        threads = threads, groups = blocks)
++
++    if blocks <= JACC.Experimental.SERIAL_SCAN_BLOCKS
++        kargs2 = (offset_values, red, op, init)
++        kernel2, _ = _kernel_maxthreads(_scan_serial_ex, kargs2,
++            _make_kname(name, "scan_serial_ex"))
++        kernel2(kargs2...; threads = 1, groups = 1)
++    else
++        JACC.Experimental.parallel_scan(
++            JACC.Experimental._block_offsets_kernel, MetalBackend, blocks,
++            offset_values, red, op; op = op, init = init)
++    end
+ 
++    kernel3(Val(threads), Val(SCAN_RUN), offset_values, ret, N, op, init, f,
++        x...; threads = threads, groups = blocks)
+     Metal.synchronize()
+ 
+     return Base.Array(ret)[]
+ end
+ 
++function _scan_kernels(N, op, red, ret, init, f, x...; name)
++    threads = 512
++    while true
++        kernel1, max1 = _kernel_maxthreads(_scan_reduce,
++            (Val(threads), Val(SCAN_RUN), N, op, red, init, f, x...),
++            _make_kname(name, "scan_reduce"))
++        kernel3, max3 = _kernel_maxthreads(_scan_blocks,
++            (Val(threads), Val(SCAN_RUN), red, ret, N, op, init, f, x...),
++            _make_kname(name, "scan_blocks"))
++        fit = prevpow(2, min(max1, max3, threads))
++        fit == threads && return kernel1, kernel3, threads
++        threads = fit
++    end
++end
++
+ # COV_EXCL_START
+-@inline function _scan_reduce(
+-        ::Val{chunk_size}, N, op, red, init, f, x...) where {chunk_size}
+-    shared_mem = MtlThreadGroupArray(eltype(red), chunk_size)
+-    i = thread_position_in_grid().x
+-    ti = thread_position_in_threadgroup().x
+-
+-    tmp::Ref{eltype(red)} = Ref(init)
+-    if i <= N
+-        @inline f(i, tmp, false, x...)
++# unrolled: LLVM can turn the loop into Int128 math, which crashes the Metal compiler
++@inline function _scan_run(::Val{run}, first, N, start, is_final, f, x...) where {run}
++    ref = Ref(start)
++    ntuple(Val(run)) do k
++        i = first + k - 1
++        i <= N && @inline f(i, ref, is_final, x...)
++        nothing
+     end
+-    @inbounds shared_mem[ti] = tmp[]
++    return ref[]
++end
+ 
+-    t_size = chunk_size
+-    step_size = chunk_size >> 1
+-    while step_size > 0
+-        threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+-        if ti <= step_size
+-            @inbounds shared_mem[ti] = op(shared_mem[ti], shared_mem[ti + step_size])
+-        end
++@inline function _scan_reduce(::Val{group}, ::Val{run}, N, op, red, init, f,
++        x...) where {group, run}
++    shared_mem = MtlThreadGroupArray(eltype(red), group)
++    ti = Int(thread_position_in_threadgroup().x)
++    first = (Int(thread_position_in_grid().x) - 1) * run + 1
++
++    @inbounds shared_mem[ti] = _scan_run(Val(run), first, N, init, false, f, x...)
++
++    step = 1
++    while step < group
+         threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+-        check_odd = t_size & 1
+-        if check_odd == 1
+-            if ti == 1
+-                @inbounds shared_mem[1] = op(shared_mem[1], shared_mem[t_size])
+-            end
++        if (ti - 1) & (2 * step - 1) == 0
++            @inbounds shared_mem[ti] = op(shared_mem[ti], shared_mem[ti + step])
+         end
+-        t_size = step_size
+-        step_size >>= 1
++        step *= 2
+     end
+ 
+-    threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+-
+     if ti == 1
+         @inbounds red[threadgroup_position_in_grid().x] = shared_mem[1]
+     end
+@@ -90,53 +99,36 @@ end
+     return nothing
+ end
+ 
+-@inline function _scan_blocks(
+-        ::Val{chunk_size}, offset_values, ret, N, op, init, f, x...) where {chunk_size}
+-    shared_mem = MtlThreadGroupArray(eltype(offset_values), 2 * chunk_size)
+-    i = thread_position_in_grid().x
+-    ti = thread_position_in_threadgroup().x
+-
+-    tmp::eltype(offset_values) = init
+-    if i <= N
+-        ref = Ref(tmp)
+-        @inline f(i, ref, false, x...)
+-        tmp = ref[]
+-    end
+-    @inbounds shared_mem[ti] = tmp
++@inline function _scan_blocks(::Val{group}, ::Val{run}, offset_values, ret, N,
++        op, init, f, x...) where {group, run}
++    shared_mem = MtlThreadGroupArray(eltype(offset_values), 2 * group)
++    ti = Int(thread_position_in_threadgroup().x)
++    first = (Int(thread_position_in_grid().x) - 1) * run + 1
++
++    @inbounds shared_mem[ti] = _scan_run(Val(run), first, N, init, false, f, x...)
+ 
+-    curr_step = 0
+-    next_step = 1
+-    max_pwr = JACC.ilog2(chunk_size) - 1
+-    for p in 0:max_pwr
++    src, dst = 0, group
++    step = 1
++    while step < group
+         threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+-        tn = 2^p
+-        @inbounds lval = shared_mem[curr_step * chunk_size + ti]
+-        if ti > tn
+-            @inbounds lval = op(lval, shared_mem[curr_step * chunk_size + ti - tn])
++        @inbounds val = shared_mem[src + ti]
++        if ti > step
++            @inbounds val = op(shared_mem[src + ti - step], val)
+         end
+-        @inbounds shared_mem[next_step * chunk_size + ti] = lval
+-        swptmp = curr_step
+-        curr_step = next_step
+-        next_step = swptmp
++        @inbounds shared_mem[dst + ti] = val
++        src, dst = dst, src
++        step *= 2
+     end
+     threadgroup_barrier(Metal.MemoryFlagThreadGroup)
+ 
+-    tmp = init
+-    @inbounds tmp = op(tmp, offset_values[threadgroup_position_in_grid().x])
++    @inbounds start = offset_values[threadgroup_position_in_grid().x]
+     if ti > 1
+-        @inbounds tmp = op(tmp, shared_mem[curr_step * chunk_size + ti - 1])
+-    end
+-
+-    if i <= N
+-        ref = Ref(tmp)
+-        @inline f(i, ref, true, x...)
+-        tmp = ref[]
++        @inbounds start = op(start, shared_mem[src + ti - 1])
+     end
+-
+-    if i == N
+-        @inbounds ret[1] = tmp
++    last = _scan_run(Val(run), first, N, start, true, f, x...)
++    if first <= N <= first + run - 1
++        @inbounds ret[1] = last
+     end
+-
+     return nothing
+ end
+ # COV_EXCL_STOP
+diff --git a/ext/oneAPIExt/experimental/scan.jl b/ext/oneAPIExt/experimental/scan.jl
+index 50f33cc..01debf1 100644
+--- a/ext/oneAPIExt/experimental/scan.jl
++++ b/ext/oneAPIExt/experimental/scan.jl
+@@ -23,7 +23,13 @@ function JACC.Experimental.parallel_scan(
+     kernel1(Val(items), N, op, red, init, f, x...; items = items, groups = groups)
+ 
+     offset_values = oneAPI.oneArray{typeof(init)}(undef, groups)
+-    kernel2(offset_values, red, op, init; items = 1, groups = 1)
++    if blocks <= JACC.Experimental.SERIAL_SCAN_BLOCKS
++        kernel2(offset_values, red, op, init; items = 1, groups = 1)
++    else
++        JACC.Experimental.parallel_scan(
++            JACC.Experimental._block_offsets_kernel, oneAPIBackend, blocks,
++            offset_values, red, op; op = op, init = init)
++    end
+ 
+     kernel3(Val(256), offset_values, ret, N, op, init, f, x...; items = items, groups = groups)
+ 
+diff --git a/src/experimental/scan.jl b/src/experimental/scan.jl
+index 917f433..b936ab3 100644
+--- a/src/experimental/scan.jl
++++ b/src/experimental/scan.jl
+@@ -72,3 +72,14 @@ end
+ end
+ 
+ @inline parallel_scan(a::AbstractArray; kw...) = parallel_scan(+, a; kw...)
++
++# above this many blocks, scan the block totals in parallel
++const SERIAL_SCAN_BLOCKS = 4096
++
++@inline function _block_offsets_kernel(i, partial, is_final, offset_values, red, op)
++    @inbounds if is_final
++        offset_values[i] = partial[]
++    end
++    @inbounds partial[] = op(partial[], red[i])
++    return nothing
++end
+diff --git a/src/threads/experimental/experimental.jl b/src/threads/experimental/experimental.jl
+index 340d21a..604c772 100644
+--- a/src/threads/experimental/experimental.jl
++++ b/src/threads/experimental/experimental.jl
+@@ -1,2 +1 @@
+-module Experimental
+-end
++include("scan.jl")
+diff --git a/src/threads/experimental/scan.jl b/src/threads/experimental/scan.jl
+new file mode 100644
+index 0000000..d1d924b
+--- /dev/null
++++ b/src/threads/experimental/scan.jl
+@@ -0,0 +1,33 @@
++@inline function _scan_range(f::F, range, start::T, is_final, x...) where {F, T}
++    partial = Ref{T}(start)
++    for i in range
++        @inline f(i, partial, is_final, x...)
++    end
++    return partial[]
++end
++
++function JACC.Experimental.parallel_scan(
++        f::F, ::Type{ThreadsBackend}, N::Integer, x::Vararg{Any, NV};
++        op::OP, init::T, name = nothing) where {F, NV, OP, T}
++    N > 0 || return init
++    nchunks = min(Threads.nthreads(), N)
++    nchunks == 1 && return _scan_range(f, 1:N, init, true, x...)
++
++    bound(c) = div(c * N, nchunks)
++    totals = Vector{T}(undef, nchunks)
++    Polyester.@batch for c in 1:nchunks
++        @inbounds totals[c] = _scan_range(
++            f, (bound(c - 1) + 1):bound(c), init, false, x...)
++    end
++    acc = init
++    for c in 1:nchunks
++        @inbounds t = totals[c]
++        @inbounds totals[c] = acc
++        acc = op(acc, t)
++    end
++    Polyester.@batch for c in 1:nchunks
++        @inbounds _scan_range(
++            f, (bound(c - 1) + 1):bound(c), totals[c], true, x...)
++    end
++    return acc
++end
+diff --git a/test/unittests.jl b/test/unittests.jl
+index 1fb2643..5556c82 100644
+--- a/test/unittests.jl
++++ b/test/unittests.jl
+@@ -468,14 +468,14 @@ end
+     @test JACC.to_host(res)[] == 1
+ end
+ 
+-if JACC.backend in ["oneapi", "cuda", "amdgpu", "metal"]
++if JACC.backend in ["threads", "oneapi", "cuda", "amdgpu", "metal"]
+     @testset "scan" begin
+         # basic accumulate
+         N = 20
+         row_counts = rand(1:10, N)
+-        row_starts = JACC.to_device(row_counts)
+-        row_ends = JACC.to_device(row_counts)
+-        JACC.Experimental.parallel_scan(N, JACC.to_device(row_counts), row_starts,
++        row_starts = JACC.to_device(copy(row_counts))
++        row_ends = JACC.to_device(copy(row_counts))
++        JACC.Experimental.parallel_scan(N, JACC.to_device(copy(row_counts)), row_starts,
+                 row_ends) do i, partial, final, counts, starts, ends
+             if final
+                 starts[i] = partial[]
+@@ -489,7 +489,7 @@ if JACC.backend in ["oneapi", "cuda", "amdgpu", "metal"]
+ 
+         # reverse accumulate
+         if JACC.backend != "metal" # can't do StepRange
+-            row_ends = JACC.to_device(row_counts)
++            row_ends = JACC.to_device(copy(row_counts))
+             JACC.Experimental.parallel_scan(N:-1:1, row_ends) do i, partial, final, ends
+                 partial[] += ends[i]
+                 if final
+@@ -529,6 +529,13 @@ if JACC.backend in ["oneapi", "cuda", "amdgpu", "metal"]
+         a = JACC.to_device(Int32[3, 1, 4, 1, 5, 9, 2, 6])
+         @test JACC.Experimental.parallel_scan(max, a; init = Int32(0)) == 9
+         @test JACC.to_host(a) == [3, 3, 4, 4, 5, 9, 9, 9]
++
++        # large enough for the parallel block scan
++        N = 3_000_001
++        host = Int32.(mod.(1:N, 7))
++        a = JACC.to_device(copy(host))
++        @test JACC.Experimental.parallel_scan(a) == sum(host)
++        @test JACC.to_host(a) == accumulate(+, host)
+     end
+ end
+ 
