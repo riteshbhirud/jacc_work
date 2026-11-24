@@ -1,0 +1,6 @@
+[JACC]
+backends = ["threads", "cuda"]
+default_backend = "threads"
+
+    [JACC.placement]
+    cuda = "deps"
