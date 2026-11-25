@@ -1,0 +1,21 @@
+name: tests
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  cpu:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: julia-actions/setup-julia@v2
+        with:
+          version: "1.12"
+      - run: julia --project=envs/threads -e 'using Pkg; Pkg.instantiate()'
+      - run: julia -t 4 --project=envs/threads test/runtests.jl
+      - run: scripts/mpiexec.sh threads 8 test/mpi_lulesh.jl 5
+      - name: CUDA kernels under CPU emulation
+        run: |
+          mkdir data
+          julia -t 4 --project=envs/threads scripts/export.jl data small
+          make -C cuda test DATA=../data SANITIZE=-fsanitize=address,undefined
