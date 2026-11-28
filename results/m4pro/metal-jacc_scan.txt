@@ -1,0 +1,4 @@
+elements       copy GB/s    dot GB/s     scan ms   Gelem/s  correct
+1048576             43.8        26.0       0.766      1.37  true
+4194304            114.3        65.5       1.913      2.19  true
+33554432           196.4       212.8      14.376      2.33  true
