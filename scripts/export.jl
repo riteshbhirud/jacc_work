@@ -29,7 +29,7 @@ function main(dir, size)
     bytes = UInt8.(min.(255, floor.(Int, 12 .* randexp(n))))
     save(joinpath(dir, "bytes.bin"), bytes)
     dev = JACC.array(bytes)
-    streams = large ? [(4096, 1), (1024, 1), (8192, 32), (16384, 32), (65536, 32)] :
+    streams = large ? [(4096, 1), (8192, 32), (16384, 32), (65536, 32)] :
               [(512, 1), (1024, 32), (4096, 32)]
     for (k, (chunk, lanes)) in enumerate(streams)
         s = RANS.encode(dev; chunk, lanes)

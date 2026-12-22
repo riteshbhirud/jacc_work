@@ -11,18 +11,6 @@ static void check(bool ok, const char* what) {
 }
 static unsigned blocks_for(int64_t n, int64_t per) { return static_cast<unsigned>((n + per - 1) / per); }
 
-template <class T> static std::vector<T> scan(const std::vector<T>& in) {
-  const int64_t n = static_cast<int64_t>(in.size());
-  const unsigned tiles = blocks_for(n, kScanTile);
-  std::vector<T> sums(tiles), offsets(tiles, T(0)), out(in.size());
-  if (tiles > 1) {
-    emu_launch(tiles, kScanBlock, [&] { scan_reduce<T>(in.data(), n, sums.data()); });
-    offsets = scan(sums);
-  }
-  emu_launch(tiles, kScanBlock, [&] { scan_tiles<T>(in.data(), n, offsets.data(), out.data()); });
-  return out;
-}
-
 template <int Block, int Run>
 static bool lookback_matches(const std::vector<int32_t>& in, const std::vector<int32_t>& want) {
   const int64_t n = static_cast<int64_t>(in.size());
@@ -53,20 +41,10 @@ int main(int argc, char** argv) {
     RansFile r(dir + name);
     RansView v{r.n, static_cast<int32_t>(r.chunk), static_cast<int32_t>(r.offsets.size()),
                r.table.data(), r.states.data(), r.offsets.data(), r.words.data()};
-    std::vector<uint8_t> a(bytes.size()), b(bytes.size());
-    if (r.lanes == 1) {
-      emu_launch(blocks_for(v.nchunks, 64), 64, [&] { rans_decode<true>(a.data(), v); });
-      emu_launch(blocks_for(v.nchunks, 64), 64, [&] { rans_decode<false>(b.data(), v); });
-    } else {
-      emu_launch(3, 64, [&] { rans_decode_lanes<true, true>(a.data(), v); });
-      emu_launch(blocks_for(v.nchunks, 2), 64, [&] { rans_decode_lanes<false, false>(b.data(), v); });
-      check(a == bytes, "rANS, read-ahead");
-      std::fill(a.begin(), a.end(), 0);
-      emu_launch(3, 64, [&] { rans_decode_lanes<true, false>(a.data(), v); });
-    }
-    const std::string what = "rANS, " + std::to_string(r.lanes) + " lanes, chunk " + std::to_string(r.chunk);
-    check(a == bytes, (what + ", shared table").c_str());
-    check(b == bytes, (what + ", global table").c_str());
+    std::vector<uint8_t> out(bytes.size());
+    if (r.lanes == 1) emu_launch(blocks_for(v.nchunks, 64), 64, [&] { rans_decode(out.data(), v); });
+    else emu_launch(3, 64, [&] { rans_decode_lanes(out.data(), v); });
+    check(out == bytes, ("rANS, " + std::to_string(r.lanes) + " lanes, chunk " + std::to_string(r.chunk)).c_str());
   }
   {
     const int64_t n = 100003;
@@ -81,9 +59,8 @@ int main(int argc, char** argv) {
     std::vector<int32_t> in(n), want(n);
     for (int64_t i = 0; i < n; ++i) in[i] = static_cast<int32_t>((i * 7919) % 101) - 50;
     std::exclusive_scan(in.begin(), in.end(), want.begin(), 0);
-    check(scan(in) == want, ("scan of " + std::to_string(n)).c_str());
     check(lookback_matches<64, 5>(in, want) && lookback_matches<320, 15>(in, want),
-          ("look-back scan of " + std::to_string(n)).c_str());
+          ("scan of " + std::to_string(n)).c_str());
   }
   for (int complete : {-1, 5, 67, 98, 99}) {
     std::vector<uint64_t> status(101);

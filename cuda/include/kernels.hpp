@@ -56,15 +56,9 @@ __global__ void unpack_frames(uint32_t* __restrict__ out, PackedView p) {
 constexpr int kProbBits = 12;
 constexpr int kTableSize = 1 << kProbBits;
 
-// chunk length must be a multiple of 4
-template <bool SharedTable>
+// one chunk per thread, chunk length must be a multiple of 4
 __global__ void rans_decode(uint8_t* __restrict__ out, RansView s) {
-  __shared__ uint32_t cached[SharedTable ? kTableSize : 1];
-  if (SharedTable) {
-    for (int k = threadIdx.x; k < kTableSize; k += blockDim.x) cached[k] = s.table[k];
-    __syncthreads();
-  }
-  const uint32_t* const table = SharedTable ? cached : s.table;
+  const uint32_t* const table = s.table;
 
   const int64_t c = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
   if (c < s.nchunks) {
@@ -88,25 +82,17 @@ __global__ void rans_decode(uint8_t* __restrict__ out, RansView s) {
   }
 }
 
-struct DirectStream {
-  const uint16_t* in;
-  __device__ DirectStream(const RansView& s, int64_t chunk) : in(s.words + s.offsets[chunk]) {}
-  __device__ uint32_t word(int k) const { return in[k]; }
-  __device__ void advance(int n) { in += n; }
-  __device__ void refill() {}
-};
-
 // Keeps the stream ahead of the decoder in three halves of 128 words. The last one
 // repeats the first, so a group of steps never has to wrap around.
 constexpr int kHalf = 128;
 
-struct BufferedStream {
+struct WordStream {
   uint64_t* ring;
   const uint16_t* words;
   const uint64_t* src;
   uint64_t pending;
   int pos, filled = 2 * kHalf;
-  __device__ BufferedStream(const RansView& s, int64_t chunk, uint64_t* warp_ring)
+  __device__ WordStream(const RansView& s, int64_t chunk, uint64_t* warp_ring)
       : ring(warp_ring + (threadIdx.x & 31)), words(reinterpret_cast<const uint16_t*>(warp_ring)) {
     const int offset = s.offsets[chunk];
     pos = offset & 63;
@@ -140,9 +126,9 @@ struct BufferedStream {
 };
 
 // 32 lanes share one word stream
-template <bool Whole, class Stream>
+template <bool Whole>
 __device__ inline void decode_lanes(uint8_t* out, int len, int groups, const uint32_t* table,
-                                    Stream in, uint32_t x) {
+                                    WordStream in, uint32_t x) {
   const unsigned lane = threadIdx.x & 31;
   const uint32_t below = (1u << lane) - 1u;
   uint32_t* dst = reinterpret_cast<uint32_t*>(out) + lane;
@@ -176,27 +162,20 @@ __device__ inline void decode_lanes(uint8_t* out, int len, int groups, const uin
 }
 
 // one chunk per warp
-template <bool SharedTable, bool Buffered>
 __global__ void rans_decode_lanes(uint8_t* __restrict__ out, RansView s) {
-  __shared__ uint32_t cached[SharedTable ? kTableSize : 1];
-  if (SharedTable) {
-    for (int k = threadIdx.x; k < kTableSize; k += blockDim.x) cached[k] = s.table[k];
-    __syncthreads();
-  }
-  const uint32_t* const table = SharedTable ? cached : s.table;
-  __shared__ uint64_t rings[Buffered ? 16 : 1][Buffered ? 3 * kHalf / 4 : 1];
+  __shared__ uint32_t table[kTableSize];
+  __shared__ uint64_t rings[16][3 * kHalf / 4];
+  for (int k = threadIdx.x; k < kTableSize; k += blockDim.x) table[k] = s.table[k];
+  __syncthreads();
   const unsigned warps = blockDim.x / 32;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * warps;
   const int groups = s.chunk / 128;
   for (int64_t c = static_cast<int64_t>(blockIdx.x) * warps + threadIdx.x / 32; c < s.nchunks; c += stride) {
     const int64_t first = c * s.chunk;
     const uint32_t x = s.states[c * 32 + (threadIdx.x & 31)];
-    const auto run = [&](auto stream) {
-      if (s.n - first >= s.chunk) decode_lanes<true>(out + first, s.chunk, groups, table, stream, x);
-      else decode_lanes<false>(out + first, static_cast<int>(s.n - first), groups, table, stream, x);
-    };
-    if constexpr (Buffered) run(BufferedStream(s, c, rings[threadIdx.x / 32]));
-    else run(DirectStream(s, c));
+    const WordStream in(s, c, rings[threadIdx.x / 32]);
+    if (s.n - first >= s.chunk) decode_lanes<true>(out + first, s.chunk, groups, table, in, x);
+    else decode_lanes<false>(out + first, static_cast<int>(s.n - first), groups, table, in, x);
   }
 }
 
@@ -216,52 +195,6 @@ __global__ void dot_blocks(const T* __restrict__ a, const T* __restrict__ b, int
   }
   __syncthreads();
   if (threadIdx.x == 0) sums[blockIdx.x] = tree[0];
-}
-
-constexpr int kScanBlock = 256;
-constexpr int kScanRun = 8;
-constexpr int kScanTile = kScanBlock * kScanRun;
-
-template <class T>
-__global__ void scan_reduce(const T* __restrict__ in, int64_t n, T* __restrict__ sums) {
-  __shared__ T tree[kScanBlock];
-  const int64_t first = static_cast<int64_t>(blockIdx.x) * kScanTile + threadIdx.x * kScanRun;
-  T acc = T(0);
-  for (int64_t i = first; i < first + kScanRun && i < n; ++i) acc += in[i];
-  tree[threadIdx.x] = acc;
-  for (unsigned half = kScanBlock / 2; half > 0; half /= 2) {
-    __syncthreads();
-    if (threadIdx.x < half) tree[threadIdx.x] += tree[threadIdx.x + half];
-  }
-  __syncthreads();
-  if (threadIdx.x == 0) sums[blockIdx.x] = tree[0];
-}
-
-template <class T>
-__global__ void scan_tiles(const T* __restrict__ in, int64_t n, const T* __restrict__ offsets,
-                           T* __restrict__ out) {
-  __shared__ T buf[2][kScanBlock];
-  const unsigned t = threadIdx.x;
-  const int64_t first = static_cast<int64_t>(blockIdx.x) * kScanTile + t * kScanRun;
-  T run[kScanRun];
-  T acc = T(0);
-  for (int k = 0; k < kScanRun; ++k) {
-    run[k] = first + k < n ? in[first + k] : T(0);
-    acc += run[k];
-  }
-  buf[0][t] = acc;
-  int src = 0;
-  for (unsigned step = 1; step < kScanBlock; step *= 2) {
-    __syncthreads();
-    buf[1 - src][t] = t >= step ? buf[src][t - step] + buf[src][t] : buf[src][t];
-    src = 1 - src;
-  }
-  __syncthreads();
-  T sum = offsets[blockIdx.x] + (t > 0 ? buf[src][t - 1] : T(0));
-  for (int k = 0; k < kScanRun; ++k) {
-    if (first + k < n) out[first + k] = sum;
-    sum += run[k];
-  }
 }
 
 constexpr uint64_t kPartial = 1ull << 32, kComplete = 2ull << 32;
