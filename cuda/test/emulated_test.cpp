@@ -31,7 +31,7 @@ static bool lookback_matches(const std::vector<int32_t>& in, const std::vector<i
   SharedBuffer<unsigned> next(1);
   out.get()[n] = 12345;
   const bool ran = emu_launch_concurrent(4, Block, [&] {
-    scan_lookback<int32_t, Block, Run>(in.data(), n, out.get(), status.get(), next.get()); });
+    scan_lookback<int32_t, Block, Run>(in.data(), n, out.get(), status.get(), next.get(), 1); });
   return ran && std::equal(want.begin(), want.end(), out.get()) && out.get()[n] == 12345;
 }
 
@@ -58,8 +58,11 @@ int main(int argc, char** argv) {
       emu_launch(blocks_for(v.nchunks, 64), 64, [&] { rans_decode<true>(a.data(), v); });
       emu_launch(blocks_for(v.nchunks, 64), 64, [&] { rans_decode<false>(b.data(), v); });
     } else {
-      emu_launch(3, 64, [&] { rans_decode_lanes<true>(a.data(), v); });
-      emu_launch(blocks_for(v.nchunks, 2), 64, [&] { rans_decode_lanes<false>(b.data(), v); });
+      emu_launch(3, 64, [&] { rans_decode_lanes<true, true>(a.data(), v); });
+      emu_launch(blocks_for(v.nchunks, 2), 64, [&] { rans_decode_lanes<false, false>(b.data(), v); });
+      check(a == bytes, "rANS, read-ahead");
+      std::fill(a.begin(), a.end(), 0);
+      emu_launch(3, 64, [&] { rans_decode_lanes<true, false>(a.data(), v); });
     }
     const std::string what = "rANS, " + std::to_string(r.lanes) + " lanes, chunk " + std::to_string(r.chunk);
     check(a == bytes, (what + ", shared table").c_str());
@@ -79,8 +82,21 @@ int main(int argc, char** argv) {
     for (int64_t i = 0; i < n; ++i) in[i] = static_cast<int32_t>((i * 7919) % 101) - 50;
     std::exclusive_scan(in.begin(), in.end(), want.begin(), 0);
     check(scan(in) == want, ("scan of " + std::to_string(n)).c_str());
-    check(lookback_matches<64, 4>(in, want) && lookback_matches<320, 12>(in, want),
+    check(lookback_matches<64, 5>(in, want) && lookback_matches<320, 15>(in, want),
           ("look-back scan of " + std::to_string(n)).c_str());
+  }
+  for (int complete : {-1, 5, 67, 98, 99}) {
+    std::vector<uint64_t> status(101);
+    int32_t want = 0, got = 0;
+    for (int k = 0; k < 100; ++k) {
+      status[k] = pack_status(k == complete ? kComplete : kPartial, k * k - 50);
+      if (k >= complete) want += k * k - 50;
+    }
+    emu_launch(1, 32, [&] {
+      const int32_t s = look_back(status.data(), 100, int32_t(7), 0u);
+      if (threadIdx.x == 0) got = s; });
+    check(got == want && status[100] == pack_status(kComplete, want + 7),
+          ("look-back to tile " + std::to_string(complete)).c_str());
   }
   {
     LookupFile f(dir + "lookup.bin");

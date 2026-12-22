@@ -49,6 +49,19 @@ template <class T> T __shfl_up_sync(uint32_t, T v, unsigned delta) {
   emu_warp->barrier.arrive_and_wait();
   return v;
 }
+template <class T> T __shfl_xor_sync(uint32_t, T v, unsigned other) {
+  const unsigned lane = threadIdx.x & 31;
+  std::memcpy(&emu_warp->slots[lane], &v, sizeof v);
+  emu_warp->barrier.arrive_and_wait();
+  std::memcpy(&v, &emu_warp->slots[lane ^ other], sizeof v);
+  emu_warp->barrier.arrive_and_wait();
+  return v;
+}
+inline void __syncwarp() { emu_warp->barrier.arrive_and_wait(); }
+#define __NV_ATOMIC_RELAXED __ATOMIC_RELAXED
+#define __NV_THREAD_SCOPE_DEVICE 0
+inline uint64_t __nv_atomic_load_n(const uint64_t* p, int order, int) { return __atomic_load_n(p, order); }
+inline void __nv_atomic_store_n(uint64_t* p, uint64_t v, int order, int) { __atomic_store_n(p, v, order); }
 inline int __popc(uint32_t x) { return __builtin_popcount(x); }
 inline uint32_t __funnelshift_r(uint32_t lo, uint32_t hi, uint32_t s) {
   return static_cast<uint32_t>((static_cast<uint64_t>(hi) << 32 | lo) >> (s & 31));

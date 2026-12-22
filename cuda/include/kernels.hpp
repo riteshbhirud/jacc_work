@@ -15,34 +15,41 @@ __host__ __device__ inline uint32_t read_bits(const uint32_t* p, I bit, int w) {
   return static_cast<uint32_t>(pair >> s) & low_mask(w);
 }
 
+struct Frame { int width, offset; uint32_t lo; bool live; };
+
+__device__ inline Frame load_frame(const PackedView& p, int64_t f, int t) {
+  if (f * p.frame + t >= p.n) return {0, 0, 0, false};
+  return {p.widths[f], p.offsets[f], p.minima[f], true};
+}
+
 // launch with blockDim.x == frame
 template <int Batch>
 __global__ void unpack_frames(uint32_t* __restrict__ out, PackedView p) {
   const int t = threadIdx.x;
   const int64_t nframes = (p.n + p.frame - 1) / p.frame;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * Batch;
-  for (int64_t first = static_cast<int64_t>(blockIdx.x) * Batch; first < nframes; first += stride) {
-    int w[Batch], offset[Batch];
-    uint32_t lo[Batch], lower[Batch], upper[Batch];
-    bool live[Batch];
+  int64_t first = static_cast<int64_t>(blockIdx.x) * Batch;
+  Frame now[Batch], next[Batch];
+#pragma unroll
+  for (int k = 0; k < Batch; ++k) now[k] = load_frame(p, first + k, t);
+  for (; first < nframes; first += stride) {
+    uint32_t lower[Batch], upper[Batch];
+#pragma unroll
+    for (int k = 0; k < Batch; ++k) next[k] = load_frame(p, first + stride + k, t);
 #pragma unroll
     for (int k = 0; k < Batch; ++k) {
-      live[k] = (first + k) * p.frame + t < p.n;
-      w[k] = live[k] ? p.widths[first + k] : 0;
-      lo[k] = live[k] ? p.minima[first + k] : 0;
-      offset[k] = live[k] ? p.offsets[first + k] : 0;
+      const uint32_t* const word = p.words + now[k].offset + (t * now[k].width >> 5);
+      lower[k] = now[k].width ? word[0] : 0;
+      upper[k] = now[k].width ? word[1] : 0;
     }
 #pragma unroll
     for (int k = 0; k < Batch; ++k) {
-      const uint32_t* const word = p.words + offset[k] + (t * w[k] >> 5);
-      lower[k] = w[k] ? word[0] : 0;
-      upper[k] = w[k] ? word[1] : 0;
-    }
-#pragma unroll
-    for (int k = 0; k < Batch; ++k)
-      if (live[k])
+      const Frame f = now[k];
+      if (f.live)
         out[(first + k) * p.frame + t] =
-            lo[k] + (__funnelshift_r(lower[k], upper[k], t * w[k] & 31) & low_mask(w[k]));
+            f.lo + (__funnelshift_r(lower[k], upper[k], t * f.width & 31) & low_mask(f.width));
+      now[k] = next[k];
+    }
   }
 }
 
@@ -81,10 +88,61 @@ __global__ void rans_decode(uint8_t* __restrict__ out, RansView s) {
   }
 }
 
-// 32 lanes share one word stream, which needs a spare word at the end
-template <bool Whole>
+struct DirectStream {
+  const uint16_t* in;
+  __device__ DirectStream(const RansView& s, int64_t chunk) : in(s.words + s.offsets[chunk]) {}
+  __device__ uint32_t word(int k) const { return in[k]; }
+  __device__ void advance(int n) { in += n; }
+  __device__ void refill() {}
+};
+
+// Keeps the stream ahead of the decoder in three halves of 128 words. The last one
+// repeats the first, so a group of steps never has to wrap around.
+constexpr int kHalf = 128;
+
+struct BufferedStream {
+  uint64_t* ring;
+  const uint16_t* words;
+  const uint64_t* src;
+  uint64_t pending;
+  int pos, filled = 2 * kHalf;
+  __device__ BufferedStream(const RansView& s, int64_t chunk, uint64_t* warp_ring)
+      : ring(warp_ring + (threadIdx.x & 31)), words(reinterpret_cast<const uint16_t*>(warp_ring)) {
+    const int offset = s.offsets[chunk];
+    pos = offset & 63;
+    src = reinterpret_cast<const uint64_t*>(s.words + (offset - pos)) + (threadIdx.x & 31);
+    const uint64_t a = src[0], b = src[32];
+    pending = src[64];
+    src += 96;
+    __syncwarp();
+    ring[0] = a;
+    ring[32] = b;
+    __syncwarp();
+  }
+  __device__ uint32_t word(int k) const { return words[pos + k]; }
+  __device__ void advance(int n) { pos += n; }
+  __device__ void refill() {
+    if (pos < filled - kHalf) return;
+    __syncwarp();
+    if (filled == 2 * kHalf) {
+      ring[0] = pending;
+      ring[64] = pending;
+      filled = 3 * kHalf;
+    } else {
+      ring[32] = pending;
+      filled = 2 * kHalf;
+      pos -= 2 * kHalf;
+    }
+    pending = *src;
+    src += 32;
+    __syncwarp();
+  }
+};
+
+// 32 lanes share one word stream
+template <bool Whole, class Stream>
 __device__ inline void decode_lanes(uint8_t* out, int len, int groups, const uint32_t* table,
-                                    const uint16_t* in, uint32_t x) {
+                                    Stream in, uint32_t x) {
   const unsigned lane = threadIdx.x & 31;
   const uint32_t below = (1u << lane) - 1u;
   uint32_t* dst = reinterpret_cast<uint32_t*>(out) + lane;
@@ -106,10 +164,11 @@ __device__ inline void decode_lanes(uint8_t* out, int len, int groups, const uin
       }
       const bool refill = live && x < 65536u;
       const uint32_t mask = __ballot_sync(0xffffffffu, refill);
-      const uint32_t word = in[__popc(mask & below)];
+      const uint32_t word = in.word(__popc(mask & below));
       x = refill ? x << 16 | word : x;
-      in += __popc(mask);
+      in.advance(__popc(mask));
     }
+    in.refill();
     if (bytes == 4) *dst = quad;
     else
       for (int j = 0; j < bytes; ++j) reinterpret_cast<uint8_t*>(dst)[j] = static_cast<uint8_t>(quad >> (8 * j));
@@ -117,7 +176,7 @@ __device__ inline void decode_lanes(uint8_t* out, int len, int groups, const uin
 }
 
 // one chunk per warp
-template <bool SharedTable>
+template <bool SharedTable, bool Buffered>
 __global__ void rans_decode_lanes(uint8_t* __restrict__ out, RansView s) {
   __shared__ uint32_t cached[SharedTable ? kTableSize : 1];
   if (SharedTable) {
@@ -125,15 +184,19 @@ __global__ void rans_decode_lanes(uint8_t* __restrict__ out, RansView s) {
     __syncthreads();
   }
   const uint32_t* const table = SharedTable ? cached : s.table;
+  __shared__ uint64_t rings[Buffered ? 16 : 1][Buffered ? 3 * kHalf / 4 : 1];
   const unsigned warps = blockDim.x / 32;
   const int64_t stride = static_cast<int64_t>(gridDim.x) * warps;
   const int groups = s.chunk / 128;
   for (int64_t c = static_cast<int64_t>(blockIdx.x) * warps + threadIdx.x / 32; c < s.nchunks; c += stride) {
     const int64_t first = c * s.chunk;
     const uint32_t x = s.states[c * 32 + (threadIdx.x & 31)];
-    const uint16_t* const in = s.words + s.offsets[c];
-    if (s.n - first >= s.chunk) decode_lanes<true>(out + first, s.chunk, groups, table, in, x);
-    else decode_lanes<false>(out + first, static_cast<int>(s.n - first), groups, table, in, x);
+    const auto run = [&](auto stream) {
+      if (s.n - first >= s.chunk) decode_lanes<true>(out + first, s.chunk, groups, table, stream, x);
+      else decode_lanes<false>(out + first, static_cast<int>(s.n - first), groups, table, stream, x);
+    };
+    if constexpr (Buffered) run(BufferedStream(s, c, rings[threadIdx.x / 32]));
+    else run(DirectStream(s, c));
   }
 }
 
@@ -215,29 +278,45 @@ template <class T> __device__ inline T status_value(uint64_t s) {
   return v;
 }
 
+__device__ inline uint64_t load_status(uint64_t* p) {
+  return __nv_atomic_load_n(p, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+}
+__device__ inline void store_status(uint64_t* p, uint64_t v) {
+  __nv_atomic_store_n(p, v, __NV_ATOMIC_RELAXED, __NV_THREAD_SCOPE_DEVICE);
+}
+
+// called by one warp, reads 32 earlier tiles at a time
 template <class T>
-__device__ inline T look_back(volatile uint64_t* status, int64_t tile, T total) {
+__device__ inline T look_back(uint64_t* status, int64_t tile, T total, unsigned delay) {
+  const int lane = threadIdx.x & 31;
+  if (lane == 0 && tile > 0) store_status(status + tile, pack_status(kPartial, total));
   T before = T(0);
-  if (tile > 0) {
-    status[tile] = pack_status(kPartial, total);
-    for (int64_t k = tile - 1;; --k) {
-      uint64_t s = status[k];
-      while (s < kPartial) {
-        __nanosleep(256);
-        s = status[k];
-      }
-      before = status_value<T>(s) + before;
-      if (s >= kComplete) break;
+  uint32_t done = 0;
+  for (int64_t k = tile - 1 - lane; done == 0; k -= 32) {
+    uint64_t s;
+    uint32_t need;
+    for (;;) {
+      s = k < 0 ? kComplete : load_status(status + k);
+      const uint32_t ready = __ballot_sync(0xffffffffu, s >= kPartial);
+      done = __ballot_sync(0xffffffffu, s >= kComplete);
+      need = done ? done ^ (done - 1) : 0xffffffffu;
+      if ((ready & need) == need) break;
+      if (delay) __nanosleep(delay);
     }
+    T part = need >> lane & 1 ? status_value<T>(s) : T(0);
+#pragma unroll
+    for (int step = 16; step > 0; step /= 2) part += __shfl_xor_sync(0xffffffffu, part, step);
+    before += part;
   }
-  status[tile] = pack_status(kComplete, before + total);
+  if (lane == 0) store_status(status + tile, pack_status(kComplete, before + total));
   return before;
 }
 
 // status and next_tile must start at zero
+// an odd Run spreads each access over all 32 shared memory banks
 template <class T, int Block, int Run>
 __global__ void scan_lookback(const T* __restrict__ in, int64_t n, T* __restrict__ out,
-                              volatile uint64_t* status, unsigned* next_tile) {
+                              uint64_t* status, unsigned* next_tile, unsigned delay) {
   static_assert(sizeof(T) == 4 && Block % 32 == 0, "4-byte values, whole warps");
   __shared__ T data[Block * Run];
   __shared__ T warp_sums[Block / 32];
@@ -276,7 +355,10 @@ __global__ void scan_lookback(const T* __restrict__ in, int64_t n, T* __restrict
       if (w == warp) before = total;
       total += warp_sums[w];
     }
-    if (t == 0) start = look_back(status, tile, total);
+    if (warp == 0) {
+      const T s = look_back(status, tile, total, delay);
+      if (lane == 0) start = s;
+    }
     __syncthreads();
 
     sum += start + before;

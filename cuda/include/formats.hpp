@@ -86,7 +86,7 @@ struct RansFile {
     n = r.scalar(); chunk = r.scalar(); lanes = r.scalar();
     table = r.array<uint32_t>(); states = r.array<uint32_t>(); offsets = r.array<int32_t>();
     words = r.array<uint16_t>();
-    words.push_back(0);
+    words.resize(words.size() + 448);  // the decoder reads ahead
   }
 };
 
