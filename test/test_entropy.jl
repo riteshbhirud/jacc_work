@@ -16,6 +16,11 @@ inputs = Dict(
     @test Array(RANS.decode(s)) == h
 end
 
+@testset "interleaved rANS: $name, chunk $chunk" for (name, h) in inputs, chunk in (128, 4096)
+    s = RANS.encode(JACC.array(copy(h)); chunk, lanes = 32)
+    @test Array(RANS.decode(s)) == h
+end
+
 @testset "self-synchronizing tANS: $name, 2^$table_log states" for (name, h) in inputs,
     table_log in (8, 11)
 
