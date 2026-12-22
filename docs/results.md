@@ -1,6 +1,6 @@
 # Results
 
-M4 Pro, 10 CPU threads (Float64) or the 20-core GPU (Float32). Full tables in `results/m4pro`.
+M4 Pro, 10 CPU threads (Float64) or the 20-core GPU (Float32).
 
 ## Bandwidth (GB/s)
 
