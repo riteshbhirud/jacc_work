@@ -23,6 +23,18 @@ template <class T> static std::vector<T> scan(const std::vector<T>& in) {
   return out;
 }
 
+template <int Block, int Run>
+static bool lookback_matches(const std::vector<int32_t>& in, const std::vector<int32_t>& want) {
+  const int64_t n = static_cast<int64_t>(in.size());
+  SharedBuffer<int32_t> out(in.size() + 1);
+  SharedBuffer<uint64_t> status(blocks_for(n, Block * Run));
+  SharedBuffer<unsigned> next(1);
+  out.get()[n] = 12345;
+  const bool ran = emu_launch_concurrent(4, Block, [&] {
+    scan_lookback<int32_t, Block, Run>(in.data(), n, out.get(), status.get(), next.get()); });
+  return ran && std::equal(want.begin(), want.end(), out.get()) && out.get()[n] == 12345;
+}
+
 int main(int argc, char** argv) {
   if (argc != 2) { std::fprintf(stderr, "usage: %s <export directory>\n", argv[0]); return 2; }
   const std::string dir = std::string(argv[1]) + "/";
@@ -30,19 +42,28 @@ int main(int argc, char** argv) {
     PackedFile p(dir + "bitpack.bin");
     PackedView v{p.n, static_cast<int32_t>(p.frame), p.minima.data(), p.widths.data(),
                  p.offsets.data(), p.words.data()};
-    std::vector<uint32_t> out(p.expected.size());
-    emu_launch(blocks_for(p.n, p.frame), v.frame, [&] { unpack_frames(out.data(), v); });
-    check(out == p.expected, "bit-unpacking");
+    std::vector<uint32_t> a(p.expected.size()), b(p.expected.size());
+    emu_launch(blocks_for(p.n, p.frame), v.frame, [&] { unpack_frames<1>(a.data(), v); });
+    emu_launch(3, v.frame, [&] { unpack_frames<4>(b.data(), v); });
+    check(a == p.expected, "bit-unpacking, one frame per block");
+    check(b == p.expected, "bit-unpacking, persistent blocks");
   }
-  {
-    RansFile r(dir + "rans.bin");
-    RansView v{r.n, static_cast<int32_t>(r.chunk), static_cast<int32_t>(r.states.size()),
+  const auto bytes = Reader(dir + "bytes.bin").array<uint8_t>();
+  for (const char* name : {"rans1.bin", "rans2.bin", "rans3.bin"}) {
+    RansFile r(dir + name);
+    RansView v{r.n, static_cast<int32_t>(r.chunk), static_cast<int32_t>(r.offsets.size()),
                r.table.data(), r.states.data(), r.offsets.data(), r.words.data()};
-    std::vector<uint8_t> a(r.expected.size()), b(r.expected.size());
-    emu_launch(blocks_for(v.nchunks, 64), 64, [&] { rans_decode<true>(a.data(), v); });
-    emu_launch(blocks_for(v.nchunks, 64), 64, [&] { rans_decode<false>(b.data(), v); });
-    check(a == r.expected, "rANS decoding, table in shared memory");
-    check(b == r.expected, "rANS decoding, table in global memory");
+    std::vector<uint8_t> a(bytes.size()), b(bytes.size());
+    if (r.lanes == 1) {
+      emu_launch(blocks_for(v.nchunks, 64), 64, [&] { rans_decode<true>(a.data(), v); });
+      emu_launch(blocks_for(v.nchunks, 64), 64, [&] { rans_decode<false>(b.data(), v); });
+    } else {
+      emu_launch(3, 64, [&] { rans_decode_lanes<true>(a.data(), v); });
+      emu_launch(blocks_for(v.nchunks, 2), 64, [&] { rans_decode_lanes<false>(b.data(), v); });
+    }
+    const std::string what = "rANS, " + std::to_string(r.lanes) + " lanes, chunk " + std::to_string(r.chunk);
+    check(a == bytes, (what + ", shared table").c_str());
+    check(b == bytes, (what + ", global table").c_str());
   }
   {
     const int64_t n = 100003;
@@ -53,11 +74,13 @@ int main(int argc, char** argv) {
     check(std::accumulate(sums.begin(), sums.end(), 0.0) ==
               std::inner_product(x.begin(), x.end(), y.begin(), 0.0), "dot product");
   }
-  for (int64_t n : {1, 7, 2048, 2049, 100003}) {
+  for (int64_t n : {1, 7, 2048, 2049, 3840, 100003}) {
     std::vector<int32_t> in(n), want(n);
     for (int64_t i = 0; i < n; ++i) in[i] = static_cast<int32_t>((i * 7919) % 101) - 50;
     std::exclusive_scan(in.begin(), in.end(), want.begin(), 0);
     check(scan(in) == want, ("scan of " + std::to_string(n)).c_str());
+    check(lookback_matches<64, 4>(in, want) && lookback_matches<320, 12>(in, want),
+          ("look-back scan of " + std::to_string(n)).c_str());
   }
   {
     LookupFile f(dir + "lookup.bin");

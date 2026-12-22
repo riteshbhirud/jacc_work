@@ -1,26 +1,49 @@
 #pragma once
+#include <cstring>
+
 #include "formats.hpp"
 
 __host__ __device__ inline uint32_t low_mask(int w) {
   return w >= 32 ? 0xffffffffu : (1u << w) - 1u;
 }
 
-__host__ __device__ inline uint32_t read_bits(const uint32_t* p, int64_t bit, int w) {
-  const int64_t k = bit >> 5;
+template <class I>
+__host__ __device__ inline uint32_t read_bits(const uint32_t* p, I bit, int w) {
+  const I k = bit >> 5;
   const int s = static_cast<int>(bit & 31);
   const uint64_t pair = static_cast<uint64_t>(p[k + 1]) << 32 | p[k];
   return static_cast<uint32_t>(pair >> s) & low_mask(w);
 }
 
 // launch with blockDim.x == frame
+template <int Batch>
 __global__ void unpack_frames(uint32_t* __restrict__ out, PackedView p) {
-  const int64_t f = blockIdx.x;
   const int t = threadIdx.x;
-  const int64_t i = f * p.frame + t;
-  if (i >= p.n) return;
-  const int w = p.widths[f];
-  const uint32_t lo = p.minima[f];
-  out[i] = w == 0 ? lo : lo + read_bits(p.words + p.offsets[f], static_cast<int64_t>(t) * w, w);
+  const int64_t nframes = (p.n + p.frame - 1) / p.frame;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * Batch;
+  for (int64_t first = static_cast<int64_t>(blockIdx.x) * Batch; first < nframes; first += stride) {
+    int w[Batch], offset[Batch];
+    uint32_t lo[Batch], lower[Batch], upper[Batch];
+    bool live[Batch];
+#pragma unroll
+    for (int k = 0; k < Batch; ++k) {
+      live[k] = (first + k) * p.frame + t < p.n;
+      w[k] = live[k] ? p.widths[first + k] : 0;
+      lo[k] = live[k] ? p.minima[first + k] : 0;
+      offset[k] = live[k] ? p.offsets[first + k] : 0;
+    }
+#pragma unroll
+    for (int k = 0; k < Batch; ++k) {
+      const uint32_t* const word = p.words + offset[k] + (t * w[k] >> 5);
+      lower[k] = w[k] ? word[0] : 0;
+      upper[k] = w[k] ? word[1] : 0;
+    }
+#pragma unroll
+    for (int k = 0; k < Batch; ++k)
+      if (live[k])
+        out[(first + k) * p.frame + t] =
+            lo[k] + (__funnelshift_r(lower[k], upper[k], t * w[k] & 31) & low_mask(w[k]));
+  }
 }
 
 constexpr int kProbBits = 12;
@@ -55,6 +78,62 @@ __global__ void rans_decode(uint8_t* __restrict__ out, RansView s) {
     }
     for (int i = len & ~3; i < len; ++i)
       out[first + i] = static_cast<uint8_t>(quad >> (8 * (i & 3)));
+  }
+}
+
+// 32 lanes share one word stream, which needs a spare word at the end
+template <bool Whole>
+__device__ inline void decode_lanes(uint8_t* out, int len, int groups, const uint32_t* table,
+                                    const uint16_t* in, uint32_t x) {
+  const unsigned lane = threadIdx.x & 31;
+  const uint32_t below = (1u << lane) - 1u;
+  uint32_t* dst = reinterpret_cast<uint32_t*>(out) + lane;
+  for (int g = 0; g < groups; ++g, dst += 32) {
+    uint32_t quad = 0;
+    int bytes = 4;
+    if (!Whole) {
+      const int left = len - (g * 128 + static_cast<int>(lane) * 4);
+      bytes = left < 0 ? 0 : left < 4 ? left : 4;
+    }
+#pragma unroll
+    for (int j = 0; j < 4; ++j) {
+      const bool live = Whole || j < bytes;
+      if (live) {
+        const uint32_t e = table[x & (kTableSize - 1)];
+        const uint32_t hi = x >> kProbBits;
+        quad |= (e & 0xffu) << (8 * j);
+        x = (e >> 8 & 0xfffu) * hi + (hi + (e >> 20));
+      }
+      const bool refill = live && x < 65536u;
+      const uint32_t mask = __ballot_sync(0xffffffffu, refill);
+      const uint32_t word = in[__popc(mask & below)];
+      x = refill ? x << 16 | word : x;
+      in += __popc(mask);
+    }
+    if (bytes == 4) *dst = quad;
+    else
+      for (int j = 0; j < bytes; ++j) reinterpret_cast<uint8_t*>(dst)[j] = static_cast<uint8_t>(quad >> (8 * j));
+  }
+}
+
+// one chunk per warp
+template <bool SharedTable>
+__global__ void rans_decode_lanes(uint8_t* __restrict__ out, RansView s) {
+  __shared__ uint32_t cached[SharedTable ? kTableSize : 1];
+  if (SharedTable) {
+    for (int k = threadIdx.x; k < kTableSize; k += blockDim.x) cached[k] = s.table[k];
+    __syncthreads();
+  }
+  const uint32_t* const table = SharedTable ? cached : s.table;
+  const unsigned warps = blockDim.x / 32;
+  const int64_t stride = static_cast<int64_t>(gridDim.x) * warps;
+  const int groups = s.chunk / 128;
+  for (int64_t c = static_cast<int64_t>(blockIdx.x) * warps + threadIdx.x / 32; c < s.nchunks; c += stride) {
+    const int64_t first = c * s.chunk;
+    const uint32_t x = s.states[c * 32 + (threadIdx.x & 31)];
+    const uint16_t* const in = s.words + s.offsets[c];
+    if (s.n - first >= s.chunk) decode_lanes<true>(out + first, s.chunk, groups, table, in, x);
+    else decode_lanes<false>(out + first, static_cast<int>(s.n - first), groups, table, in, x);
   }
 }
 
@@ -119,6 +198,98 @@ __global__ void scan_tiles(const T* __restrict__ in, int64_t n, const T* __restr
   for (int k = 0; k < kScanRun; ++k) {
     if (first + k < n) out[first + k] = sum;
     sum += run[k];
+  }
+}
+
+constexpr uint64_t kPartial = 1ull << 32, kComplete = 2ull << 32;
+
+template <class T> __device__ inline uint64_t pack_status(uint64_t flag, T v) {
+  uint32_t bits;
+  memcpy(&bits, &v, 4);
+  return flag | bits;
+}
+template <class T> __device__ inline T status_value(uint64_t s) {
+  const uint32_t bits = static_cast<uint32_t>(s);
+  T v;
+  memcpy(&v, &bits, 4);
+  return v;
+}
+
+template <class T>
+__device__ inline T look_back(volatile uint64_t* status, int64_t tile, T total) {
+  T before = T(0);
+  if (tile > 0) {
+    status[tile] = pack_status(kPartial, total);
+    for (int64_t k = tile - 1;; --k) {
+      uint64_t s = status[k];
+      while (s < kPartial) {
+        __nanosleep(256);
+        s = status[k];
+      }
+      before = status_value<T>(s) + before;
+      if (s >= kComplete) break;
+    }
+  }
+  status[tile] = pack_status(kComplete, before + total);
+  return before;
+}
+
+// status and next_tile must start at zero
+template <class T, int Block, int Run>
+__global__ void scan_lookback(const T* __restrict__ in, int64_t n, T* __restrict__ out,
+                              volatile uint64_t* status, unsigned* next_tile) {
+  static_assert(sizeof(T) == 4 && Block % 32 == 0, "4-byte values, whole warps");
+  __shared__ T data[Block * Run];
+  __shared__ T warp_sums[Block / 32];
+  __shared__ T start;
+  __shared__ unsigned claimed;
+  const int t = threadIdx.x, lane = t & 31, warp = t >> 5;
+  const int64_t ntiles = (n + Block * Run - 1) / (Block * Run);
+  for (;;) {
+    if (t == 0) claimed = atomicAdd(next_tile, 1u);
+    __syncthreads();
+    const int64_t tile = claimed;
+    if (tile >= ntiles) break;
+    const int64_t first = tile * (Block * Run) + t;
+    const bool whole = (tile + 1) * (Block * Run) <= n;
+#pragma unroll
+    for (int k = 0; k < Run; ++k)
+      data[k * Block + t] = whole || first + k * Block < n ? in[first + k * Block] : T(0);
+    __syncthreads();
+
+    T sum = T(0);
+#pragma unroll
+    for (int k = 0; k < Run; ++k) sum += data[t * Run + k];
+#pragma unroll
+    for (int step = 1; step < 32; step *= 2) {
+      const T left = __shfl_up_sync(0xffffffffu, sum, step);
+      if (lane >= step) sum += left;
+    }
+    if (lane == 31) warp_sums[warp] = sum;
+    sum = __shfl_up_sync(0xffffffffu, sum, 1);
+    if (lane == 0) sum = T(0);
+    __syncthreads();
+
+    T before = T(0), total = T(0);
+#pragma unroll
+    for (int w = 0; w < Block / 32; ++w) {
+      if (w == warp) before = total;
+      total += warp_sums[w];
+    }
+    if (t == 0) start = look_back(status, tile, total);
+    __syncthreads();
+
+    sum += start + before;
+#pragma unroll
+    for (int k = 0; k < Run; ++k) {
+      const T v = data[t * Run + k];
+      data[t * Run + k] = sum;
+      sum += v;
+    }
+    __syncthreads();
+#pragma unroll
+    for (int k = 0; k < Run; ++k)
+      if (whole || first + k * Block < n) out[first + k * Block] = data[k * Block + t];
   }
 }
 

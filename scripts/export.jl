@@ -27,8 +27,15 @@ function main(dir, size)
 
     n = large ? 1 << 28 : 50_001
     bytes = UInt8.(min.(255, floor.(Int, 12 .* randexp(n))))
-    s = RANS.encode(JACC.array(bytes); chunk = large ? 4096 : 512)
-    save(joinpath(dir, "rans.bin"), s.n, s.chunk, s.table, s.states, s.offsets, s.words, bytes)
+    save(joinpath(dir, "bytes.bin"), bytes)
+    dev = JACC.array(bytes)
+    streams = large ? [(4096, 1), (1024, 1), (8192, 32), (16384, 32), (65536, 32)] :
+              [(512, 1), (1024, 32), (4096, 32)]
+    for (k, (chunk, lanes)) in enumerate(streams)
+        s = RANS.encode(dev; chunk, lanes)
+        save(joinpath(dir, "rans$k.bin"), s.n, s.chunk, s.lanes, s.table, s.states,
+            s.offsets, s.words)
+    end
 
     kw = large ? (;) : (; size = :small, ngrid = 500, bins = 1000)
     lookups = large ? 17_000_000 : 10_000
@@ -39,7 +46,7 @@ function main(dir, size)
         ix.log_rows, ix.width, ix.block_words, lookups, XSBench.simulate(raw, lookups),
         raw.grid, raw.num_nucs, raw.mats, raw.concs, raw.cdf, raw.method.index.data,
         ix.base, ix.words)
-    println("wrote bitpack.bin, rans.bin and lookup.bin to $dir")
+    println("wrote test data to $dir")
 end
 
 main(ARGS[1], get(ARGS, 2, "small"))

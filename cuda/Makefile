@@ -19,7 +19,7 @@ build/benchmark: src/benchmark.cu include/kernels.hpp include/formats.hpp
 
 build/emulated_test: test/emulated_test.cpp test/cuda_emu.hpp include/kernels.hpp include/formats.hpp
 	@mkdir -p build
-	$(CXX) -std=c++20 -O2 -g -Wall -Wextra $(SANITIZE) -Iinclude -Itest $< -o $@ -pthread
+	$(CXX) -std=c++20 -O2 -g -Wall -Wextra -Wno-unknown-pragmas $(SANITIZE) -Iinclude -Itest $< -o $@ -pthread
 
 test: build/emulated_test
 	build/emulated_test $(DATA)

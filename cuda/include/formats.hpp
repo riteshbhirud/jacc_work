@@ -19,7 +19,7 @@ struct RansView {
   int32_t chunk;
   int32_t nchunks;
   const uint32_t* table;  // symbol | (freq-1) << 8 | bias << 20
-  const uint32_t* states;
+  const uint32_t* states;  // one per chunk and lane
   const int32_t* offsets;
   const uint16_t* words;
 };
@@ -78,14 +78,15 @@ struct PackedFile {
 };
 
 struct RansFile {
-  int64_t n, chunk;
+  int64_t n, chunk, lanes;
   std::vector<uint32_t> table, states; std::vector<int32_t> offsets;
-  std::vector<uint16_t> words; std::vector<uint8_t> expected;
+  std::vector<uint16_t> words;
   explicit RansFile(const std::string& p) {
     Reader r(p);
-    n = r.scalar(); chunk = r.scalar();
+    n = r.scalar(); chunk = r.scalar(); lanes = r.scalar();
     table = r.array<uint32_t>(); states = r.array<uint32_t>(); offsets = r.array<int32_t>();
-    words = r.array<uint16_t>(); expected = r.array<uint8_t>();
+    words = r.array<uint16_t>();
+    words.push_back(0);
   }
 };
 

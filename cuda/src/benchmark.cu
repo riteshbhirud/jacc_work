@@ -72,6 +72,14 @@ static void report(const char* name, double seconds, double output_bytes, double
 
 static unsigned blocks_for(int64_t n, int64_t per) { return static_cast<unsigned>((n + per - 1) / per); }
 
+// enough blocks to fill every SM once
+static unsigned resident_blocks(int threads, int64_t most) {
+  int dev; cudaDeviceProp prop;
+  CUDA_CHECK(cudaGetDevice(&dev));
+  CUDA_CHECK(cudaGetDeviceProperties(&prop, dev));
+  return static_cast<unsigned>(std::min<int64_t>(most, int64_t(prop.multiProcessorCount) * (2048 / threads)));
+}
+
 static void bench_copy() {
   const size_t n = size_t(1) << 27;
   Buffer<double> a(n), b(n);
@@ -90,9 +98,16 @@ static void bench_unpack(const std::string& path) {
                      offsets.get(), words.get()};
   const double in = minima.bytes() + words.bytes() + widths.bytes() + offsets.bytes();
   std::printf("bit-packing ratio %.2f\n", out.bytes() / in);
-  const double t = best_seconds([&] {
-    unpack_frames<<<blocks_for(f.n, f.frame), v.frame>>>(out.get(), v); });
-  report("bit-unpack", t, out.bytes(), in + out.bytes(), out.host() == f.expected);
+  const unsigned frames = blocks_for(f.n, f.frame), resident = resident_blocks(v.frame, frames);
+  const auto run = [&](const char* name, auto launch) {
+    CUDA_CHECK(cudaMemset(out.get(), 0, out.bytes()));
+    const double t = best_seconds(launch);
+    report(name, t, out.bytes(), in + out.bytes(), out.host() == f.expected);
+  };
+  run("bit-unpack, block per frame", [&] { unpack_frames<1><<<frames, v.frame>>>(out.get(), v); });
+  run("bit-unpack, persistent", [&] { unpack_frames<1><<<resident, v.frame>>>(out.get(), v); });
+  run("bit-unpack, persistent, 2 frames", [&] { unpack_frames<2><<<resident, v.frame>>>(out.get(), v); });
+  run("bit-unpack, persistent, 4 frames", [&] { unpack_frames<4><<<resident, v.frame>>>(out.get(), v); });
 }
 
 #ifdef WITH_NVCOMP
@@ -131,29 +146,33 @@ static void bench_nvcomp_ans(const std::vector<uint8_t>& data) {
 }
 #endif
 
-static void bench_rans(const std::string& path) {
+static void bench_rans(const std::string& path, const std::vector<uint8_t>& data) {
   const RansFile f(path);
   Buffer<uint32_t> table(f.table), states(f.states);
   Buffer<int32_t> offsets(f.offsets);
   Buffer<uint16_t> words(f.words);
-  Buffer<uint8_t> out(f.expected.size());
-  const RansView v{f.n, static_cast<int32_t>(f.chunk), static_cast<int32_t>(f.states.size()),
+  Buffer<uint8_t> out(data.size());
+  const RansView v{f.n, static_cast<int32_t>(f.chunk), static_cast<int32_t>(f.offsets.size()),
                    table.get(), states.get(), offsets.get(), words.get()};
   const double in = 512 + states.bytes() + offsets.bytes() + words.bytes();
-  std::printf("rANS ratio %.3f, %d chunks of %d\n", out.bytes() / in, v.nchunks, v.chunk);
+  std::printf("rANS ratio %.3f, %d chunks of %d, %d lanes\n", out.bytes() / in, v.nchunks, v.chunk,
+              static_cast<int>(f.lanes));
   for (const int threads : {128, 256, 512}) {
-    const unsigned blocks = blocks_for(v.nchunks, threads);
-    double t = best_seconds([&] { rans_decode<false><<<blocks, threads>>>(out.get(), v); });
-    report(("rANS decode, global table, " + std::to_string(threads)).c_str(), t, out.bytes(),
-           in + out.bytes(), out.host() == f.expected);
-    CUDA_CHECK(cudaMemset(out.get(), 0, out.bytes()));
-    t = best_seconds([&] { rans_decode<true><<<blocks, threads>>>(out.get(), v); });
-    report(("rANS decode, shared table, " + std::to_string(threads)).c_str(), t, out.bytes(),
-           in + out.bytes(), out.host() == f.expected);
+    const auto run = [&](const char* name, auto launch) {
+      CUDA_CHECK(cudaMemset(out.get(), 0, out.bytes()));
+      const double t = best_seconds(launch);
+      report((name + std::to_string(threads)).c_str(), t, out.bytes(), in + out.bytes(), out.host() == data);
+    };
+    if (f.lanes == 1) {
+      const unsigned blocks = blocks_for(v.nchunks, threads);
+      run("rANS decode, global table, ", [&] { rans_decode<false><<<blocks, threads>>>(out.get(), v); });
+      run("rANS decode, shared table, ", [&] { rans_decode<true><<<blocks, threads>>>(out.get(), v); });
+    } else {
+      const unsigned blocks = resident_blocks(threads, blocks_for(v.nchunks, threads / 32));
+      run("rANS decode, global table, ", [&] { rans_decode_lanes<false><<<blocks, threads>>>(out.get(), v); });
+      run("rANS decode, shared table, ", [&] { rans_decode_lanes<true><<<blocks, threads>>>(out.get(), v); });
+    }
   }
-#ifdef WITH_NVCOMP
-  bench_nvcomp_ans(f.expected);
-#endif
 }
 
 static void bench_dot() {
@@ -198,6 +217,20 @@ template <class T> static void launch_scan(const T* in, int64_t n, T* out,
   scan_tiles<T><<<tiles, kScanBlock>>>(in, n, sums, out);
 }
 
+template <int Block, int Run>
+static void bench_lookback(const Buffer<int32_t>& in, int64_t n, Buffer<int32_t>& out,
+                           const std::vector<int32_t>& want) {
+  const unsigned tiles = blocks_for(n, Block * Run), blocks = resident_blocks(Block, tiles);
+  Buffer<uint64_t> state(tiles + 1);
+  CUDA_CHECK(cudaMemset(out.get(), 0, out.bytes()));
+  const double t = best_seconds([&] {
+    CUDA_CHECK(cudaMemsetAsync(state.get(), 0, state.bytes()));
+    scan_lookback<int32_t, Block, Run><<<blocks, Block>>>(
+        in.get(), n, out.get(), state.get(), reinterpret_cast<unsigned*>(state.get() + tiles)); });
+  report(("scan, look-back, " + std::to_string(Block) + "x" + std::to_string(Run)).c_str(), t,
+         out.bytes(), 2.0 * out.bytes(), out.host() == want);
+}
+
 static void bench_scan() {
   const int64_t n = int64_t(1) << 27;
   std::vector<int32_t> h(n), want(n);
@@ -213,6 +246,11 @@ static void bench_scan() {
   }
   double t = best_seconds([&] { launch_scan(in.get(), n, out.get(), levels); });
   report("scan, reduce-then-scan", t, out.bytes(), 3.0 * out.bytes(), out.host() == want);
+
+  bench_lookback<256, 16>(in, n, out, want);
+  bench_lookback<320, 12>(in, n, out, want);
+  bench_lookback<512, 8>(in, n, out, want);
+  bench_lookback<512, 16>(in, n, out, want);
 
   size_t bytes = 0;
   CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, bytes, in.get(), out.get(), n));
@@ -256,7 +294,13 @@ int main(int argc, char** argv) {
   if (argc > 2) reps = std::max(1, std::atoi(argv[2]));
   bench_copy();
   bench_unpack(dir + "bitpack.bin");
-  bench_rans(dir + "rans.bin");
+  {
+    const auto data = Reader(dir + "bytes.bin").array<uint8_t>();
+    for (int k = 1; k <= 5; ++k) bench_rans(dir + "rans" + std::to_string(k) + ".bin", data);
+#ifdef WITH_NVCOMP
+    bench_nvcomp_ans(data);
+#endif
+  }
   bench_dot();
   bench_scan();
   bench_lookup(dir + "lookup.bin");
